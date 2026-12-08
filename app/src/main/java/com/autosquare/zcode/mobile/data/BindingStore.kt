@@ -16,6 +16,7 @@ object BindingStore {
     private const val KEY_URL = "bound_url"
     private const val KEY_KEEPALIVE = "keepalive_enabled"
     private const val KEY_SOUND = "sound_enabled"
+    private const val KEY_BANNER_GUIDE = "banner_guide_shown"
 
     /** 页面导航域名白名单。来源：桌面 app.asar endpoint 白名单 + 实测 OAuth 授权域（zchat.z.ai）。 */
     private val ALLOWED_SUFFIXES = listOf(
@@ -77,6 +78,14 @@ object BindingStore {
 
     fun setSound(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_SOUND, enabled).apply()
+    }
+
+    /** 「任务提醒不会弹出横幅」的引导是否已经出现过。 */
+    fun bannerGuideShown(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_BANNER_GUIDE, false)
+
+    fun markBannerGuideShown(context: Context) {
+        prefs(context).edit().putBoolean(KEY_BANNER_GUIDE, true).apply()
     }
 
     private fun prefs(context: Context) =

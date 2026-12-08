@@ -43,8 +43,10 @@ MainActivity (singleTask)
      │    │   二进制帧头 + JSON。解码后 topic=controller/tasks-index，
      │    │   deltas[].task.meta{taskId,title} + task.activity.phase（running/completedSuccess/error）。
      │    │   维护 taskId→phase，相位跃迁到完成/失败 → 原生通知（首见只做基线，避免历史任务刷屏）。
-     │    │   同一任务优先使用任务索引的活动时间与状态，忽略滞后的旧版会话状态。
-     │    │   任务仍在 running 时，单独读取待处理交互，向 Android 上报提问、计划审批和权限确认。
+    │    │   同一任务优先使用任务索引的活动时间与状态，忽略滞后的旧版会话状态。
+    │    │   任务仍在 running 时，单独读取待处理交互，向 Android 上报提问、计划审批和权限确认。
+     │    │   中继连接（URL 含 /remote/ws2）存活满 15 秒后关闭时调用 ZCodeNative.relayClosed，供界面层判断后台断连。
+     │    │   页面冷启动时会建一条连接并在约半秒后关闭重载，属于启动流程，不算中断。
      │    ├─ ⓪ window.Notification 垫片（兜底）：页面 web 模式 showTaskNotification 的实现是
      │    │   `if (!document.hasFocus() && Notification.permission==='granted') new Notification(title,{body})`，
      │    │   WebView 里该 API 恒为 denied → 页面通知永不触发。垫片伪装 granted 并把
@@ -59,6 +61,8 @@ MainActivity (singleTask)
      │    │     文本命中 重新生成二维码/被踢出 → onKicked（引导重扫）
      │    └─ TEXT_REPLACEMENTS 文案替换 + 登录页原生化（见下）
      └─ NativeBridge (window.ZCodeNative) → Notifier
+          └─ relayClosed → WebScreen 结合 Activity 生命周期判断是否在后台关闭 → 回到前台提示一次
+             （华为为可操作的引导卡片，其他系统为 Toast）
 
 顶部工具栏的刷新与设置使用 24dp 线框矢量图标，随主题着色。两个按钮保留 Material 的触控区域，并分别向读屏服务提供“刷新页面”和“设置”标签。
 
@@ -70,6 +74,9 @@ ConnectionService (前台服务 specialUse)
  └─ 仅保进程（WS 连接活在主进程 WebView 里）；常驻静默通知 + 「重新扫码」动作
  └─ onTaskRemoved 自动停止（划掉任务即断连接，防止后台「幽灵占用」抢配对）
  └─ 检测到「被踢」时 WebScreen 主动停服务（被踢=另一设备占用，不反抢）
+BackgroundRun (service/BackgroundRun.kt) 后台受限识别与引导状态
+ └─ 读取 ApplicationExitInfo：主进程带着前台服务被华为电源管理整包结束 → 下次启动时引导
+ └─ 引导卡片（WebScreen.GuideCard）：「去设置」/「知道了」；24 小时内不重复弹出
 ```
 
 ### 通知三通道（notify/Notifier.kt）
@@ -80,17 +87,21 @@ ConnectionService (前台服务 specialUse)
 
 `WebScreen.kt` 的设置面板通过 Android 的 `ACTION_APPLICATION_DETAILS_SETTINGS` 打开本包应用信息。华为机型显示「耗电详情 → 启动管理」路径，用户可以单独为 ZCode 开启「允许后台活动」。复测时把已连接的工作区退到后台，在原先会断开的时长之后，从桌面端完成一条任务；回到手机应用之前先检查任务通知，单凭常驻服务或进程仍在无法确认消息送达。
 
-2026-11-22 在 JEF-AN00 上单独为 ZCode 开启「允许后台活动」后，使用带上述入口的 Release 测试包复测。系统记录工作区于 18:07:30 退到后台，18:39:02 在任务通知通道 `alerts` 发出提醒，18:39:13 才回到前台。该次提醒在连续后台约 31 分半时送达。
+2026-11-22 在 JEF-AN00 上单独为 ZCode 开启「允许后台活动」后，使用带上述入口的 Release 测试包复测。系统记录工作区于 18:07:30 退到后台，18:39:02 在任务通知通道 `alerts` 发出提醒，18:39:13 才回到前台。该次提醒在连续后台约 31 分半时送达。这次验证与 2026-11-20、11-26 的验证一样，都是通过 adb 在 USB 连接（充电）状态下进行的，不覆盖未充电场景，见下文「后台断连的排查结论」。
 
 任务事件从中继帧携带 `taskId` 到 Android，系统通知各自持有独立的不可变 PendingIntent。点击后等待工作区就绪，按任务 ID 打开列表项。目标行折叠时，通过工作区搜索按 ID 核对结果；已打开其他会话时先返回任务列表。页面显示匹配的会话 ID 后结束定位。无目标或目标不可用时显示原通知内容。静默的连接通知仍用于返回应用。
 
 回归检查可运行 `node tests/task-notifications.mjs`。真机验收时先打开任务 A，再回到 Android 桌面，让电脑完成任务 B。先在手机通知栏确认收到 B 的提醒，再点通知核对会话标题及最新回复。2026-11-20 已在华为 JEF-AN00 的 Release 包跑通这条路径。
 
-| Channel | 用途 | 声音 |
-|---|---|---|
-| `keepalive` | 前台服务常驻 | 无（IMPORTANCE_LOW） |
-| `alerts` | 任务提醒 | `res/raw/task_notification_pop.mp3`（提取自 ZCode 桌面端安装包，官方同款提示音）+ 震动 |
-| `alerts_silent` | App 内关闭「提醒声音」时的任务通知 | 无 |
+通道的重要性在创建时一次定好：通道建好后应用只能调低它的重要性，删掉重建会恢复原设置，要改变默认行为只能换新 ID 再删除旧通道。
+
+| Channel | 用途 | 重要性 | 声音 |
+|---|---|---|---|
+| `keepalive_v2` | 前台服务常驻 | MIN，不在状态栏显示图标 | 无 |
+| `alerts_v2` | 任务提醒，默认弹出横幅 | HIGH | `res/raw/task_notification_pop.mp3`（提取自 ZCode 桌面端安装包，官方同款提示音）+ 震动 |
+| `alerts_silent_v2` | App 内关闭「提醒声音」时的任务通知，系统设置里显示为「任务提醒（静音）」 | HIGH | 无 |
+
+v1 的 `alerts`、`alerts_silent` 建成的是 DEFAULT，只响铃不弹横幅，应用启动时删除；下文 2026-11-20 至 11-26 的送达验证都发生在 v1 通道上。
 
 中继状态变化和网页 Notification 都可能报告一次任务结束。`inject.js` 按任务 ID 和完成／失败结果在 10 秒内合并，重新进入 running 后开启下一轮。网页只给出标题时短暂等待中继，再用 ID 或未配对的同名结果匹配。两个不同 ID 的同名任务分别提醒。Android 端仍按 `dedupeKey` 在 10 秒内去重；关闭提醒声音时使用静默通道。
 
@@ -104,6 +115,78 @@ ConnectionService (前台服务 specialUse)
 
 熄屏验收时，同时检查 Android 的 `notification_enqueue` 事件和 `dumpsys audio` 的音频焦点记录。华为真机曾在同一条提醒后先出现系统的 `USAGE_NOTIFICATION`，约一秒后又出现 WebView 的 `USAGE_MEDIA`。修复后，同轮实测只有一次任务通知入队和一次系统通知音频请求。
 
+### 通知横幅（2026-12-09，华为 JEF-AN00）
+
+系统只在通知重要性不低于 HIGH 时弹出横幅，应用能自动做的只是把通道建成 HIGH。v1 的 `alerts` 建成的是 DEFAULT，所以此前只响铃不弹横幅；换成 `alerts_v2` 后，按 Android 的规则非华为系统默认弹出横幅（没有在非华为设备上实测）。
+
+**华为上通道重要性不起作用**。`alerts_v2` 存储的重要性是 4，系统实际按 3 处理：`dumpsys notification` 里每条任务提醒的 `stats` 是 `requestedImportance=4, naturalImportance=3`，`effectiveNotificationChannel` 的 `mImportance=3`，SystemUI 记 `No heads up: unimportant notification`。原因是华为的消息分类：未申请「自分类权益」的应用，本机通知按资讯营销处理（华为《本地通知频次及分类管控通知》：developer.huawei.com/consumer/cn/doc/hmscore-common-Guides/push_notice_local-0000001615143510；《消息分类标准》：developer.huawei.com/consumer/cn/doc/HMSCore-Guides/message-classification-0000001149358835）。2026-12-09 的 10 组对照全部不弹：通知类别（`EVENT`、`REMINDER`、`MESSAGE`、`ALARM`）、`PRIORITY_MAX`、`VISIBILITY_PRIVATE`，以及新建的默认铃声、自定义铃声、静音、重要性 5、带描述的通道。
+
+**决定横幅的是应用级开关**。应用信息 → 通知管理（`com.huawei.systemmanager/.notificationmanager.ui.NotificationAllChannelSettingsActivity`）的「提醒方式」里有「锁屏通知」和「横幅通知」两个勾选框，ZCode 的「横幅通知」默认未勾选。00:42 勾选后，同一条测试通知立即弹出横幅（`isHeadsup=true`）。熄屏时点亮屏幕显示横幅的情况没有测。00:50 用去掉调试入口的最终包经正式桥接口 `notifyTask` 复测，同样弹出。
+
+两处相似的位置都不是它。「应用通知」页（`ACTION_APP_NOTIFICATION_SETTINGS`）里类别「任务提醒」的「重要性」本来就显示“高：在屏幕上短暂显示，并允许发出提示音”，把它降为一般再调回高也不弹横幅；`ACTION_CHANNEL_NOTIFICATION_SETTINGS` 打开的类别页没有横幅开关，铃声一栏显示的是资源编号而不是名称。
+
+**应用既改不了也读不到**。直接拉起通知管理页的动作 `huawei.intent.action.NOTIFICATIONALLCHANNELSETTINGS` 对 adb 和应用都是 `SecurityException: Permission Denial`。开关打开前后通道的读数完全相同；`userLockedFields` 等字段是 `@TestApi`，应用读不到。应用能打开的最近页面是应用信息（`ACTION_APPLICATION_DETAILS_SETTINGS`），它的第一项就是「通知管理」。
+
+**引导**。`WebScreen.kt` 的 `Guide.NoBanner` 在两种情况下出现，都只引导一次（`banner_guide_shown`）：
+
+- 任务提醒通道的重要性被调到 HIGH 以下（`Notifier.canShowBanner` 读通道存储的重要性）。回到前台发现用户调回后，卡片自动消失。适用于用户在系统设置里调低，或部分系统默认关闭新应用横幅的情况。
+- 华为设备：按机型判断，不看通道读数。文案指明 应用信息 → 通知管理 → 提醒方式 → 横幅通知，「去开启」打开应用信息。
+
+设置面板里的「通知横幅」入口在其他系统只在通道被调低时出现，打开通道设置页；华为上始终保留（读不到开关状态），打开应用信息。卸载重装后系统设置和引导状态一起重置。
+
+真机验证（2026-12-09，debug 包）：启动后日志为 `show guide: NoBanner`，卡片的标题、说明、路径和两个按钮显示完整；「去开启」打开 `InstalledAppDetails`，返回后点「知道了」卡片消失；设置面板显示「通知横幅 / 由系统设置决定… / 去开启」，按钮同样打开应用信息。
+
+**没能做到的**。华为上无法让横幅默认打开。华为文档给出的途径是在 AppGallery Connect 申请「自分类权益」（审核 5 个工作日），但文档里最高一档的提醒方式只写了锁屏、铃声、振动，不含横幅。同机的 WePass 调高类别重要性后弹过横幅，之后又不再弹出，原因未查明。官方规则还写了未申请权益的本机通知限频（每天 2 条或 5 条），这台手机上一分钟内发的 12 条通知全部进了通知栏，没有观察到限频。以上只在这一台 HarmonyOS 4.2 设备上验证，其他华为版本和其他厂商系统没有测过。
+
+### 后台断连的排查结论（2026-12-08，华为 JEF-AN00）
+
+未充电时把应用切到后台，连接在 3–15 秒内断开，回到前台后页面自动重连。以下事实来自桌面端日志的 `web-remote-control` 记录、`dumpsys usagestats`、`dumpsys batterystats --history` 和注入页面的定时器探针，各方时间戳相互对齐：
+
+- 断开时刻与切后台或熄屏相隔 3–15 秒，且只出现在未充电时：拔掉 USB 后 8–9 秒断开，插回后 3–8 秒恢复。USB 供电期间切后台 13 分钟以上连接保持。
+- 断开期间进程没有执行。页面内每秒触发的定时器在 59 分 49 秒内一次都没有运行，解冻时积压的 socket close 与 online/offline 事件同时到达。同一时段 `document.visibilityState` 保持 `visible`，桌面日志里没有 `hiddenDurationMs`，即移动页没有执行自身的挂起逻辑。
+- 系统的处理方式有两种：冻结进程，以及由 `iAwareF[SystemManager]` 直接结束进程（见 `dumpsys activity exit-info` 的 description）。未充电时按 Home 回到桌面，2.7 秒后主进程即被结束（2026-12-08 20:50:28 退后台，20:50:30 结束，退出时 importance=125）。
+- 华为「启动管理」中本应用原为「自动管理」开启、「允许后台活动」关闭。该设置不能由应用写入，原因见下文「不能自动打开的原因」。应用卸载后重新安装会把它重置为默认；2026-11-26 23:34 的全新安装（`firstInstallTime`）之后才开始出现本节描述的现象。覆盖安装（`adb install -r`）不会重置，2026-12-08 三次覆盖安装后保持不变。
+- 刚安装的应用在「应用信息」里没有耗电统计，「耗电详情」入口为禁用状态，无法从该入口进入「启动管理」。应用有耗电统计后入口恢复可点击，此时 应用信息 → 耗电详情 → 启动管理 直接进入本应用的手动管理面板；此前只能从 设置 → 应用和服务 → 应用启动管理 进入。
+- 2026-12-08 21:55 为本应用关闭「自动管理」、单独打开「允许后台活动」后，`dumpsys powergenius -a` 中本应用从 `mSmartOptimizeApps` 移到 `mNeverOptimizeApps`，手动管理面板的读数是三个开关里只有「允许后台活动」开启。随后拔线复测未再断连，见下文「拔线复测」。
+
+`dumpsys battery unplug` 不能模拟真实断电：PowerGenius 的 `DeviceStateService` 仍报告 `UsbConnected=true`，后台连接照常保持。未充电场景只能拔掉 USB 线验证。
+
+**不能自动打开的原因**。「允许后台活动」只能由用户在系统设置里手动打开，应用一侧能做的只有检测和引导：
+
+- 「应用启动管理」页（`com.huawei.systemmanager/.appcontrol.activity.StartupAppControlActivity`）要求 `com.huawei.permission.external_app_settings.USE_COMPONENT`，设置搜索页（`com.android.settings/.Settings$HwSettingsSearchActivity`）要求 `huawei.android.permission.HW_SIGNATURE_OR_SYSTEM`，都是华为签名级权限，`adb shell` 直接打开同样被拒。应用能打开的最近两页是本应用的「应用信息」（`ACTION_APPLICATION_DETAILS_SETTINGS`）和设置首页（`ACTION_SETTINGS`）。
+- 请求忽略电池优化（`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`）在华为上不解决问题。同机的 WePass 已获该项授权（列在 `dumpsys deviceidle whitelist`），仍在 2026-12-07 被强制停止 6 次，每次连前台服务进程一起结束。它的提醒不依赖自身进程存活，是因为另有华为推送通道。
+
+**后台断连提示**。`inject.js` 创建 URL 含 `/remote/ws2` 的 WebSocket 时，除页面自身的回调外另行注册 `open`、`close` 监听，连接存活满 15 秒后关闭才调用 `ZCodeNative.relayClosed()`。页面冷启动时会建立一条中继连接，打开后约 0.45 秒即关闭并重新加载，这是启动流程而不是中断，短于该时长的关闭不上报。`WebScreen.kt` 通过 Activity 生命周期跟踪前后台：连接在后台关闭，或在回到前台 10 秒内关闭（进程解冻后关闭事件可能晚于 `onResume` 送达），记为一次后台中断。「后台提醒」关闭或处于被踢状态时不记。`node tests/background-connection.mjs` 覆盖存活时长过滤、上报、非中继过滤和重复注入。
+
+**后台受限引导**。`service/BackgroundRun.kt` 保存引导状态，`WebScreen.kt` 的 `GuideCard` 是带「去设置」「知道了」的自绘卡片（横幅引导也用它，见「通知横幅」）。华为设备上后台中断改用这张卡片，其他系统仍用每次进程生命周期一次的 Toast。后台受限的卡片在三种情况下出现：
+
+- 华为首次使用：工作区首次加载后出现一次。此时「耗电详情」多半还不可点击，「去设置」打开设置首页，文案给出 应用和服务 → 应用启动管理 的路径。状态记在 `guide_shown`，卸载重装后重新出现，与被重置的系统设置对应。
+- 中继在后台关闭：回到前台时出现，判断方式同上。
+- 进程被电源管理结束：进程结束时 WebView 随之消失，收不到关闭事件。下次启动时用 `getHistoricalProcessExitReasons` 读取本包的退出记录，命中后出现卡片。「去设置」打开应用信息，走 耗电详情 → 启动管理。
+
+每次卡片出现都记录时刻，24 小时内不再弹卡片，期间的后台中断只给 Toast；间隔满后若有新的强制结束记录仍会提示。
+
+退出记录的筛选（`BackgroundRun.isPowerKill`）同时要求主进程、reason 为 `USER_REQUESTED`、退出时 importance 低于 `IMPORTANCE_SERVICE`、description 含 `iAware`。这台手机 3675 条退出记录中有 1121 条带 `iAware`，除电源管理整包结束（`SystemManager`、`PowerGenie`）外还有缓存进程清理（`CachedClean`、`CacheEx`、`SmartClean`，退出时 importance=400）和内存不足杀进程（`LowMem`，reason=2）。后两类不代表后台运行受限：用户从最近任务划掉应用后，残留的缓存进程被清理时不应提示。划掉应用本身不产生退出记录，adb 强制停止的记录 description 为 `… by app`，都不命中。`app/src/test/java/com/autosquare/zcode/mobile/service/BackgroundRunTest.kt` 用真实记录覆盖这些情况，运行 `./gradlew.bat testDebugUnitTest`。
+
+2026-12-08 在 JEF-AN00 的 debug 包上逐项验证：
+
+- 冷启动三次：启动时的中继关闭（存活约 0.45 秒）不再被判为后台中断，没有提示。
+- 切后台后断网：断网 3 秒内中继连接关闭（存活 18.3 秒），回到前台弹出卡片，「去设置」打开应用信息。
+- 冷却期内再次断网：没有卡片，日志走 Toast 分支。
+- 强制结束：按 20:50:30 的真实退出记录，下次启动时弹出卡片；点「知道了」后重启不再出现。
+- 华为首次引导：三种文案显示完整，「去设置」打开 `com.android.settings/.HWSettings`，关闭后重启不再出现。
+- 从最近任务划掉应用：不产生退出记录。
+
+非华为机型的 Toast 分支没有在真机上验证。
+
+**拔线复测**。应用已配对时拔掉 USB 线，按 Home 回到桌面等待约 1 分钟，再锁屏 5 分钟以上，最后插回。对照桌面端日志里 `waiting_terminal` 与 `paired` 的时间：亮屏后台与锁屏期间都保持 `paired`，说明未充电场景通过；只有锁屏期间断开，属于系统休眠导致心跳停发，是否在前台服务中持有唤醒锁需要单独评估耗电后决定。
+
+2026-12-08 的复测结果：23:15:04 拔线，23:22:18 插回，共 7 分 14 秒，应用一直在后台。期间亮灭屏三次，最长连续锁屏 4 分 42 秒，系统进入过休眠。进程 pid 自始至终是 3919，没有退出记录，插回后连接保持服务仍是前台服务；桌面端中继状态全程没有离开 `paired`。修复前未充电切后台 3–15 秒即断，对照说明「允许后台活动」消除了冻结和结束进程。
+
+期间页面重连过一次，原因不是系统管控：23:16:02 手机的 Wi-Fi 被关闭、网络切到移动数据，页面在 6 秒内重新认证并配对。网络切换同样会触发「后台断连提示」，这是该提示的已知来源。半小时以上的持续锁屏熄屏没有测过。
+
+**真机回归注意**。`connectedDebugAndroidTest` 在测试结束后会卸载被测应用并清除其数据，包括绑定、登录状态和运行时权限授权。需要保留登录状态的设备上不要运行该任务。
+
 ## 依据的关键逆向事实（来自桌面 app.asar，2026-11）
 
 - 扫码内容 = `https://zcode.z.ai/remote/v4?sid=<设备ID>&mid=…&name=…&app_version=…`；
@@ -115,9 +198,11 @@ ConnectionService (前台服务 specialUse)
 ## 构建 / 调试
 
 ```bash
-# 本机 Git Bash 无 JAVA_HOME，用 Android Studio 自带 JBR：
-JAVA_HOME="C:\Program Files\Android\Android Studio\jbr" ./gradlew.bat installDebug
+# 构建需要 JDK 17–21。本机 Git Bash 无 JAVA_HOME，临时指定已安装的 JDK 21：
+JAVA_HOME="C:\Users\<用户名>\.jdks\ms-21.0.13.1" ./gradlew.bat installDebug
 ```
+
+Android Studio 自带的 JBR 升级到 25 后，Gradle 8.9 内嵌的 Kotlin 无法解析版本号 `25.0.4.1`，构建脚本编译阶段即失败。此时改用 17–21 之间的 JDK，不要修改项目的 Gradle 版本。
 
 - **通知钩子实测**：`chrome://inspect` 远程调试 WebView（debug 构建默认可调试），桌面端跑任务触发真实推送，观察 DOM 与注入脚本命中情况（`adb logcat -s ZCodeWeb` 看 console 转发）。
 - **模拟器无相机扫码场景**：可用 `adb shell run-as com.autosquare.zcode.mobile` 直接写 `shared_prefs/zcode_binding.xml` 注入绑定 URL（桌面端二维码旁有「复制链接」按钮）。

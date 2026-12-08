@@ -20,16 +20,27 @@ data class TaskAlert(val token: String, val taskId: String, val title: String, v
 
 /**
  * 通知中枢。三个 channel：
- * - keepalive：前台服务常驻通知，IMPORTANCE_LOW 静默（模式平移自 01-GeoBuild-Mobile/AssistService.kt）
- * - alerts：任务提醒，系统提示音（提取自 ZCode 桌面端的 task-notification-pop.mp3）+ 震动
- * - alerts_silent：关闭「提醒声音」后的任务通知
+ * - keepalive：前台服务常驻通知，IMPORTANCE_MIN 静默（模式平移自 01-GeoBuild-Mobile/AssistService.kt）
+ * - alerts：任务提醒，IMPORTANCE_HIGH，弹出横幅，带 ZCode 桌面端的 task-notification-pop 提示音和震动
+ * - alerts_silent：关闭「提醒声音」后的任务通知，弹出横幅，无声无震动
+ *
+ * 提醒通道的 ID 带版本号：通道创建后应用只能调低它的重要性，删掉重建会恢复原设置，
+ * 要改变默认行为只能换新 ID，再删除旧通道。
+ *
+ * 华为（EMUI 10 及以上）是例外：未取得消息自分类权益的应用，本机通知被系统按 DEFAULT 处理，
+ * 类别的重要性显示为“高”也不弹横幅，要由用户在 应用信息 → 通知管理 → 提醒方式 里勾选「横幅通知」。
+ * 这个开关应用读不到，由界面层按机型引导，见 WebScreen 的 Guide.NoBanner。
  */
 object Notifier {
 
     /** v2：IMPORTANCE_MIN —— 不显示状态栏图标，仅在通知栏底部折叠（前台服务必需的最小存在感）。 */
     const val CHANNEL_KEEPALIVE = "keepalive_v2"
-    const val CHANNEL_ALERTS = "alerts"
-    const val CHANNEL_ALERTS_SILENT = "alerts_silent"
+
+    /** v2：IMPORTANCE_HIGH，任务提醒默认弹出横幅。v1 是 IMPORTANCE_DEFAULT，只响铃不弹横幅。 */
+    const val CHANNEL_ALERTS = "alerts_v2"
+    const val CHANNEL_ALERTS_SILENT = "alerts_silent_v2"
+    private const val CHANNEL_ALERTS_V1 = "alerts"
+    private const val CHANNEL_ALERTS_SILENT_V1 = "alerts_silent"
 
     const val KEEPALIVE_NOTIFICATION_ID = 7
     const val ACTION_RESCAN = "com.autosquare.zcode.mobile.RESCAN"
@@ -55,17 +66,18 @@ object Notifier {
         val alerts = NotificationChannel(
             CHANNEL_ALERTS,
             context.getString(R.string.notif_channel_alerts),
-            NotificationManager.IMPORTANCE_DEFAULT,
+            NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = context.getString(R.string.notif_channel_alerts_desc)
             setSound(popSoundUri(context), notificationAudioAttributes())
             enableVibration(true)
         }
 
+        // 与带铃声的通道区分开：两个通道在系统设置里各占一行，同名时用户分不清该改哪一个
         val alertsSilent = NotificationChannel(
             CHANNEL_ALERTS_SILENT,
-            context.getString(R.string.notif_channel_alerts),
-            NotificationManager.IMPORTANCE_DEFAULT,
+            context.getString(R.string.notif_channel_alerts_silent),
+            NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = context.getString(R.string.notif_channel_alerts_desc)
             setSound(null, null)
@@ -73,8 +85,28 @@ object Notifier {
         }
 
         nm.createNotificationChannels(listOf(keepalive, alerts, alertsSilent))
-        // 清理旧的高打扰 channel
+        // 清理旧的高打扰 channel 和不弹横幅的 v1 提醒 channel
         runCatching { nm.deleteNotificationChannel("keepalive") }
+        runCatching { nm.deleteNotificationChannel(CHANNEL_ALERTS_V1) }
+        runCatching { nm.deleteNotificationChannel(CHANNEL_ALERTS_SILENT_V1) }
+    }
+
+    /** 当前承载任务提醒的通道，由「提醒声音」开关决定。 */
+    fun alertChannel(context: Context): String =
+        if (BindingStore.soundEnabled(context)) CHANNEL_ALERTS else CHANNEL_ALERTS_SILENT
+
+    /**
+     * 任务提醒通道的重要性是否不低于 HIGH：不低于时系统才会在屏幕顶部弹出横幅。
+     * 新建的通道默认满足；用户在系统设置里调低后会低于该级别。应用无法把已有的通道调回 HIGH，
+     * 只能在检测到时引导用户去打开。
+     *
+     * 这只反映通道存储的重要性，不代表实际效果：华为上读数为 HIGH 时通知仍可能不弹横幅，
+     * 系统实际采用的重要性应用读不到，见类说明。
+     */
+    fun canShowBanner(context: Context): Boolean {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return true
+        val channel = nm.getNotificationChannel(alertChannel(context)) ?: return true
+        return channel.importance >= NotificationManager.IMPORTANCE_HIGH
     }
 
     /** 提取自 ZCode 桌面端安装包的 task-notification-pop-qiQ1Ge3C.mp3。 */

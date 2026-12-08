@@ -192,11 +192,19 @@
    * 中继任务状态和网页通知可能同时送达，均交给 reportResult：
    * workspace-list-updated 等帧内含 sessions[{sessionId, phase, title}]，
    * phase: completedSuccess / completedInterrupted / error。
-   * 维护 sessionId→phase 映射，相位跃迁到完成/失败 → 原生通知。 */
+   * 维护 sessionId→phase 映射，相位跃迁到完成/失败 → 原生通知。
+   * 存活足够久的中继连接关闭时上报原生层，由原生层结合前后台状态提示「后台连接中断」。 */
   if (!window.__zcWsHooked) {
     window.__zcWsHooked = true;
     try {
       var OrigWS = window.WebSocket;
+      // 移动页的中继连接：wss://<host>/api/v1/remote/ws2?token=…
+      function isRelaySocket(url) {
+        return typeof url === 'string' && url.indexOf('/remote/ws2') !== -1;
+      }
+      // 页面启动时会建立一条中继连接，配对后随即关闭并重新加载，存活只有几秒，不代表连接中断。
+      // 只有存活达到这个时长的连接关闭，才作为中断上报原生层。
+      var RELAY_STABLE_MS = 15000;
       var lastPhase = {};
       var taskVersions = new Map();
       var pendingCounts = new Map();
@@ -374,6 +382,16 @@
         var ws = (protocols === undefined) ? new OrigWS(url) : new OrigWS(url, protocols);
         try {
           var origAdd = ws.addEventListener;
+          if (isRelaySocket(url) && typeof origAdd === 'function') {
+            var openedAt = 0;
+            origAdd.call(ws, 'open', function () { openedAt = Date.now(); });
+            // 独立挂一个 close 监听，不依赖页面是否注册了关闭回调。
+            origAdd.call(ws, 'close', function () {
+              var age = openedAt ? Date.now() - openedAt : -1;
+              console.log('[zc-ws] relay closed age=' + age);
+              if (age >= RELAY_STABLE_MS) { try { bridge()?.relayClosed(); } catch (e) {} }
+            });
+          }
           ws.addEventListener = function (type, fn, opts) {
             if (type === 'message' && typeof fn === 'function') {
               var w = function (ev) { try { handleFrame(ev.data); } catch (e) {} return fn.call(this, ev); };
