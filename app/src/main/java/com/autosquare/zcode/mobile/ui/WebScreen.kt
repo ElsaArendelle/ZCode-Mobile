@@ -28,6 +28,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -401,6 +402,17 @@ fun WebScreen(url: String, alert: TaskAlert?, onAlertHandled: (TaskAlert) -> Uni
         webView?.goBack()
     }
 
+    // 自绘覆盖层不是 Dialog，不拦截返回键：覆盖层打开时按返回会退到桌面，或让页面后退。
+    // 此时返回只关闭覆盖层。必须写在上一条之后，分发器把返回交给最后登记的那个。
+    BackHandler(enabled = menuOpen || settingsOpen || guide != null || kicked) {
+        when {
+            menuOpen -> menuOpen = false
+            settingsOpen -> settingsOpen = false
+            guide != null -> guide = null
+            else -> kicked = false
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         // 常驻工具栏（状态栏与页面之间，自绘条不与页面内容重叠）：扫码 / 刷新 / 设置
         Row(
@@ -751,7 +763,7 @@ private fun KickBanner(onRescan: () -> Unit, onDismiss: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.padding(32.dp).fillMaxWidth(),
+            modifier = Modifier.padding(32.dp).fillMaxWidth().absorbClicks(),
             color = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.large,
         ) {
@@ -770,6 +782,16 @@ private fun KickBanner(onRescan: () -> Unit, onDismiss: () -> Unit) {
         }
     }
 }
+
+/**
+ * 自绘卡片的点击吸收。卡片本身不可点，不吸收时点击会交给遮罩的关闭手势，
+ * 点到卡片上的文字（如设置面板的开关标签）就关掉卡片。
+ */
+@Composable
+private fun Modifier.absorbClicks(): Modifier = clickable(
+    interactionSource = remember { MutableInteractionSource() },
+    indication = null,
+) {}
 
 /** 引导卡片的来源，决定文案与「去设置」打开的页面。 */
 internal enum class Guide { Killed, Interrupted, Huawei, NoBanner, NotificationsOff }
@@ -896,7 +918,7 @@ private fun GuideCard(guide: Guide, onDismiss: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.padding(32.dp).fillMaxWidth(),
+            modifier = Modifier.padding(32.dp).fillMaxWidth().absorbClicks(),
             color = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.large,
         ) {
@@ -941,7 +963,7 @@ private fun SettingsDialog(onDismiss: () -> Unit, channelLowered: Boolean, notif
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.padding(32.dp).fillMaxWidth(),
+            modifier = Modifier.padding(32.dp).fillMaxWidth().absorbClicks(),
             color = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.large,
         ) {

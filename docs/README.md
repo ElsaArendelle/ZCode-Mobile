@@ -70,7 +70,8 @@ MainActivity (singleTask)
 菜单交互（重要设计）：**无悬浮按钮**——页面是全屏沉浸 SPA，任何悬浮元素都会与页面 header 重叠挡点击。
 菜单=长按屏幕任意处唤出（WebView.setOnLongClickListener 拦截，替换默认文本选择）；
 首次使用 Toast 提示一次。菜单/设置/被踢提示全部为自绘覆盖层（Compose 弹层组件在
-WebView 混合层级坐标错乱，不可用）。
+WebView 混合层级坐标错乱，不可用）。覆盖层打开时返回键只关闭覆盖层，卡片内的点击不触发
+遮罩的关闭手势，见「原生 Android 适配（2026-12-09，Android 17 模拟器，16 KB 内存页）」。
 ConnectionService (前台服务 specialUse)
  └─ 仅保进程（WS 连接活在主进程 WebView 里）；常驻静默通知 + 「重新扫码」动作
  └─ onTaskRemoved 自动停止（划掉任务即断连接，防止后台「幽灵占用」抢配对）
@@ -171,6 +172,52 @@ v1 的 `alerts`、`alerts_silent` 建成的是 DEFAULT，只响铃不弹横幅�
 - debug 包可以通过 WebView 远程调试调用 `window.ZCodeNative.notifyTask('task', 标题, 正文, 去重键, 任务ID)` 和 `relayClosed()`，分别触发任务通知和后台断连提示。
 - Git Bash 下 `adb push`、`adb pull` 的设备路径以 `/data` 开头时会被转换成 Windows 路径，需要 `MSYS_NO_PATHCONV=1`，本地路径写成 `C:/...`。
 - 新建虚拟机上没有复现的问题，先对比两边的首帧耗时（`logcat` 的 `Displayed` 和 `Davey!`），再考虑用延迟制造同样的条件做对照。
+
+### 原生 Android 适配（2026-12-09，Android 17 模拟器，16 KB 内存页）
+
+在一台新建的 Android 17（API 37，16 KB 内存页）模拟器上验证 1.0.5：AVD 为 `Pixel_10_Pro`，位于 `D:\android-avd`（用户级环境变量 `ANDROID_AVD_HOME`），Google Play 镜像，WebView 149.0.7827.5，系统语言简体中文，分辨率 1280×2856。此前测试用的 `Pixel_9_Pro_API_36` 和临时虚拟机 `ZCode_Test_API_36` 已删除，上一节的存储空间问题在这台虚拟机上不存在。
+
+**16 KB 内存页**。1.0.4 在这台虚拟机上每次冷启动都弹出系统对话框「Android 应用兼容性：此应用不符合 16 KB 对齐要求……将以页面大小兼容模式运行」，`dumpsys package` 中本包为 `pageSizeCompat=4`。
+
+- 原因是 CameraX 1.3.4 的 `libimage_processing_util_jni.so` 仍按 4 KB 对齐。对话框同时列出 ML Kit 的 `libbarhopper_v3.so` 并标注「未知错误」，该库本身已按 16 KB 对齐，升级 CameraX 后不再出现。
+- 修复是把 `gradle/libs.versions.toml` 中的 CameraX 由 1.3.4 升到 1.4.2。1.4.2 的 `libimage_processing_util_jni.so`、`libsurface_util_jni.so` 已按 16 KB 对齐，`minCompileSdk` 仍为 34，不需要改动 compileSdk、AGP 或 SDK Platform；1.5.x 要求 compileSdk 35，没有采用。`ScanScreen.kt` 用到的 `Preview`、`ImageAnalysis`、`ProcessCameraProvider` 接口与 1.3.4 相同，代码没有改动。
+- 1.0.5 的 debug 与 release 安装包各有 12 个原生库（`libbarhopper_v3.so`、`libimage_processing_util_jni.so`、`libsurface_util_jni.so` × 4 个 ABI），其中 `arm64-v8a` 与 `x86_64` 的全部通过下面对齐检查；两份安装到虚拟机后均为 `pageSizeCompat=0`，冷启动不再弹出对话框。32 位的 `libbarhopper_v3.so` 未按 16 KB 对齐，16 KB 页的设备只运行 64 位代码，不受影响。
+
+检查方法：
+
+- `adb shell dumpsys package <包名> | grep pageSizeCompat`：`4` 为页面大小兼容模式，`0` 为正常。
+- `logcat` 中搜 `PageSizeMismatch`（`AppWarnings` 的 `Showing PageSizeMismatchDialog`）。
+- 安装包内每个 64 位 `.so` 的每个 LOAD 段都应满足 `p_align ≥ 16384` 且 `p_offset % 16384 == p_vaddr % 16384`，这是系统的判定条件。
+- `zipalign -c -P 16 -v 4 <apk>` 检查包内 `.so` 文件的对齐。
+
+**覆盖层的返回键与点击**。长按菜单、设置面板、引导卡片和被踢提示是与页面同层级的自绘覆盖层，不是 Dialog，此前不处理返回键：覆盖层打开时按返回会退到桌面，页面可以后退时则让页面后退。卡片的点击也没有被吸收，点设置面板里的开关标签或说明文字会触发遮罩的关闭手势，面板随即关闭。修复都在 `WebScreen.kt`：
+
+- 新增一个 `BackHandler`，菜单、设置面板、引导卡片或被踢提示打开时，返回只关闭该覆盖层。它必须写在页面后退用的 `BackHandler` 之后，分发器把返回交给最后登记的回调。
+- 新增 `Modifier.absorbClicks()`（无涟漪的 `clickable`），加在设置面板、引导卡片、被踢提示的卡片上。遮罩和「知道了」「完成」等按钮的关闭行为不变。
+
+**界面测试**。`app/src/androidTest/java/com/autosquare/zcode/mobile/OverlayDismissTest.kt` 覆盖上面两点：打开设置面板后点开关标签，面板仍在；返回后面板关闭、工具栏仍可访问；长按打开菜单后返回，菜单关闭。写法上有几处约束：
+
+- 不使用 Espresso 和 Compose 测试规则。项目固定的 Espresso 3.6.1 在 Android 17 上初始化输入注入器时报 `NoSuchMethodException: android.hardware.input.InputManager.getInstance`，`createComposeRule` 的测试在规则阶段就会失败，测试体不会执行。更高版本的 Espresso 能否解决没有验证，项目 compileSdk 为 34，升级测试库前要先核对其 compileSdk 要求。测试改为用无障碍节点定位，用 `Instrumentation.sendPointerSync` 和 `sendKeyDownUpSync` 输入真实的触摸和按键。
+- 长按须按下后等到菜单出现再抬起。按固定时长等待在主线程忙时不可靠，系统的长按判定尚未触发，抬起事件就先到了。
+- 测试期间临时改写绑定地址并关闭「后台提醒」（界面退到前台之外时 `MainActivity` 会启动保活服务），结束时恢复。`BindingStore` 的写入是异步落盘的，测试进程随即结束会丢失，恢复后须在同一偏好文件上执行一次 `edit().commit()`；跑完后核对 `shared_prefs/zcode_binding.xml`。
+
+同一目录下 `ExampleInstrumentedTest` 的断言原本是建项目时的模板包名，已改为 `com.autosquare.zcode.mobile`。设备测试共 3 条，运行方式：`adb -s emulator-5554 shell am instrument -w -r com.autosquare.zcode.mobile.test/androidx.test.runner.AndroidJUnitRunner`。
+
+**其余验证**（1.0.5 debug 包，结果与 Android 16 一致）：
+
+- 相机权限对话框选「使用应用时」后预览出现，ML Kit 识别库加载成功（日志 `barhopper::deep_learning::OnedDecoderClient is created successfully`）。
+- 相册识别：Android 17 的 Photo Picker 先勾选再点「完成」。一张自制二维码和一张包含二维码的整屏截图都能识别并绑定。相机实拍没有测，虚拟机的相机是模拟画面。
+- 通知权限：首次拒绝后出现卡片（`show guide: NotificationsOff`），「去开启」打开本应用的通知设置页；连续拒绝两次后再次启动不再弹系统对话框（权限标志为 `USER_SET|USER_FIXED`），设置面板显示「通知权限」行，打开总开关并返回后该行消失。
+- 横幅：`alerts_v2` 重要性为 4 时任务通知弹出横幅（SystemUI 日志 `HeadsUpNotificationVisibilityChange(isVisible=true)`）。在通道设置页关闭「在屏幕上弹出」后通道重要性变为 3，回到应用出现横幅引导卡片，文案含「在屏幕上弹出」；调回后卡片自动消失。第二次调低不再出卡片，设置面板显示「通知横幅」行，此时通知重要性为 3，不弹横幅。
+- 设置面板：关闭「提醒声音」后任务通知走 `alerts_silent_v2`，仍弹横幅；关闭「后台提醒」后说明文字和「打开 ZCode 系统应用信息」按钮隐藏；该按钮打开的应用信息页在 Android 17 上是 `com.android.settings.spa.SpaActivity`。
+- 前台服务：按 Home 后 `ConnectionService` 为前台服务，通知在 `keepalive_v2`、重要性 2；回到应用后服务停止。
+- 后台断连提示：在后台调用 `relayClosed()`，回到前台后日志为 `relay closed in background; show reconnect hint` 并显示 Toast。文案超过两行，系统在「允许 ZCode」之后截断（Android 12 起文字 Toast 最多显示两行），文案未改。
+- 冷启动 10 次（`am start -W` 的 `TotalTime` 为 1.6–3.8 秒），工具栏全部显示。
+- `node tests/oauth-webview.mjs` 的两条断言通过。
+
+release 包另外做了冒烟：安装后无兼容性对话框，相机、相册绑定、设置面板的返回键与点击、前台服务的启停均正常。
+
+没有验证的：华为 JEF-AN00 没有安装 1.0.5，CameraX 1.4.2 和覆盖层的改动没有在该机上实测；Android 12 及以下没有设备。
 
 ### 后台断连的排查结论（2026-12-08，华为 JEF-AN00）
 
