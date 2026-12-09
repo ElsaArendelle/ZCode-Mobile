@@ -139,7 +139,7 @@ object Notifier {
                 }
             }
         }
-        if (!hasNotificationPermission(context)) return
+        if (!canNotify(context)) return
 
         val channel = if (silent) CHANNEL_ALERTS_SILENT else CHANNEL_ALERTS
         val token = UUID.randomUUID().toString()
@@ -211,6 +211,16 @@ object Notifier {
         Build.VERSION.SDK_INT < 33 ||
             context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    /**
+     * 应用当前能否发出通知：Android 13 起要求运行时权限；任何版本上，用户都可以在系统设置里整体关闭
+     * 本应用的通知。两种情况应用都无法代为打开，只能由界面层引导，见 WebScreen 的 Guide.NotificationsOff。
+     */
+    fun canNotify(context: Context): Boolean {
+        if (!hasNotificationPermission(context)) return false
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return true
+        return nm.areNotificationsEnabled()
+    }
 }
 
 /** 供 ServiceCompat.startForeground 使用（API 34 要求显式传 type）。 */

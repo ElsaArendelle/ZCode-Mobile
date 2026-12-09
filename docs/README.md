@@ -37,6 +37,7 @@ MainActivity (singleTask)
      ├─ OAuth 登录：WebChromeClient.onCreateWindow 把独立授权窗口内的 WebView 交给 Chromium。
      │    服务端处理回调，主页面保持打开并轮询登录结果。
      ├─ zcode:// 深链拦截（桌面 OAuth 回调，壳内不放行）
+     ├─ WebView 容器裁剪到自身边界（clipToBounds）：否则首帧较慢时页面底色会盖住上方工具栏，见「原生 Android 适配」
      ├─ inject.js（只读观察，零改动页面）
      │    ├─ ⓪-b **WebSocket 帧嗅探（任务完成/失败主通道，已实测闭环）**：
      │    │   relay 帧为明文信封 {"type":"data","payload":{"dataBase64":...}}，内层是
@@ -77,6 +78,7 @@ ConnectionService (前台服务 specialUse)
 BackgroundRun (service/BackgroundRun.kt) 后台受限识别与引导状态
  └─ 读取 ApplicationExitInfo：主进程带着前台服务被华为电源管理整包结束 → 下次启动时引导
  └─ 引导卡片（WebScreen.GuideCard）：「去设置」/「知道了」；24 小时内不重复弹出
+ └─ 通知未开启、横幅引导卡片：各只出现一次，「去开启」打开系统通知设置，见「通知横幅」「原生 Android 适配」
 ```
 
 ### 通知三通道（notify/Notifier.kt）
@@ -117,7 +119,7 @@ v1 的 `alerts`、`alerts_silent` 建成的是 DEFAULT，只响铃不弹横幅�
 
 ### 通知横幅（2026-12-09，华为 JEF-AN00）
 
-系统只在通知重要性不低于 HIGH 时弹出横幅，应用能自动做的只是把通道建成 HIGH。v1 的 `alerts` 建成的是 DEFAULT，所以此前只响铃不弹横幅；换成 `alerts_v2` 后，按 Android 的规则非华为系统默认弹出横幅（没有在非华为设备上实测）。
+系统只在通知重要性不低于 HIGH 时弹出横幅，应用能自动做的只是把通道建成 HIGH。v1 的 `alerts` 建成的是 DEFAULT，所以此前只响铃不弹横幅；换成 `alerts_v2` 后，按 Android 的规则非华为系统默认弹出横幅，已在 Android 16 模拟器上实测（见「原生 Android 适配」）。
 
 **华为上通道重要性不起作用**。`alerts_v2` 存储的重要性是 4，系统实际按 3 处理：`dumpsys notification` 里每条任务提醒的 `stats` 是 `requestedImportance=4, naturalImportance=3`，`effectiveNotificationChannel` 的 `mImportance=3`，SystemUI 记 `No heads up: unimportant notification`。原因是华为的消息分类：未申请「自分类权益」的应用，本机通知按资讯营销处理（华为《本地通知频次及分类管控通知》：developer.huawei.com/consumer/cn/doc/hmscore-common-Guides/push_notice_local-0000001615143510；《消息分类标准》：developer.huawei.com/consumer/cn/doc/HMSCore-Guides/message-classification-0000001149358835）。2026-12-09 的 10 组对照全部不弹：通知类别（`EVENT`、`REMINDER`、`MESSAGE`、`ALARM`）、`PRIORITY_MAX`、`VISIBILITY_PRIVATE`，以及新建的默认铃声、自定义铃声、静音、重要性 5、带描述的通道。
 
@@ -132,11 +134,43 @@ v1 的 `alerts`、`alerts_silent` 建成的是 DEFAULT，只响铃不弹横幅�
 - 任务提醒通道的重要性被调到 HIGH 以下（`Notifier.canShowBanner` 读通道存储的重要性）。回到前台发现用户调回后，卡片自动消失。适用于用户在系统设置里调低，或部分系统默认关闭新应用横幅的情况。
 - 华为设备：按机型判断，不看通道读数。文案指明 应用信息 → 通知管理 → 提醒方式 → 横幅通知，「去开启」打开应用信息。
 
-设置面板里的「通知横幅」入口在其他系统只在通道被调低时出现，打开通道设置页；华为上始终保留（读不到开关状态），打开应用信息。卸载重装后系统设置和引导状态一起重置。
+设置面板里的「通知横幅」入口在其他系统只在通道被调低时出现，打开通道设置页；华为上始终保留（读不到开关状态），打开应用信息。通知不可用时由「通知权限」入口取代，见下节。卸载重装后系统设置和引导状态一起重置。
 
 真机验证（2026-12-09，debug 包）：启动后日志为 `show guide: NoBanner`，卡片的标题、说明、路径和两个按钮显示完整；「去开启」打开 `InstalledAppDetails`，返回后点「知道了」卡片消失；设置面板显示「通知横幅 / 由系统设置决定… / 去开启」，按钮同样打开应用信息。
 
 **没能做到的**。华为上无法让横幅默认打开。华为文档给出的途径是在 AppGallery Connect 申请「自分类权益」（审核 5 个工作日），但文档里最高一档的提醒方式只写了锁屏、铃声、振动，不含横幅。同机的 WePass 调高类别重要性后弹过横幅，之后又不再弹出，原因未查明。官方规则还写了未申请权益的本机通知限频（每天 2 条或 5 条），这台手机上一分钟内发的 12 条通知全部进了通知栏，没有观察到限频。以上只在这一台 HarmonyOS 4.2 设备上验证，其他华为版本和其他厂商系统没有测过。
+
+### 原生 Android 适配（2026-12-09，Android 16 模拟器）
+
+华为之外的系统此前没有实测。以下在一台 Android 16（API 36）模拟器上验证：系统镜像与 `Pixel_9_Pro_API_36` 相同，WebView 157.0.8103.50，系统语言简体中文。其他 Android 版本和其他厂商系统没有测过。
+
+**冷启动后顶部工具栏不显示**。已提交的 1.0.3 在 `Pixel_9_Pro_API_36` 上冷启动 16 次，其中 14 次工具栏所在的区域只有页面的白色底，直到下一次触摸或切出再切回才出现；页面内容本身的位置正常。
+
+- 触发条件是首帧耗时。`AndroidView` 的 factory 在首帧内创建 WebView，这台虚拟机上首帧耗时 2–2.6 秒。新建的虚拟机首帧 1.2 秒，10 次冷启动没有复现；在 factory 里人为延迟 1.5 秒后 10 次全部复现。
+- 原因是 WebView 首次绘制超出了自身边界。容器默认不裁剪，WebView 把页面底色刷到了整个 Compose 区域的顶部，盖住它上方的工具栏；空白区域是纯白（`FFFFFF`），连工具栏自己的底色（`FFFBFE`）都没有。之后页面静止不再出帧，没有新的帧把工具栏补回来；通过远程调试把网页背景改成红色，那一行仍是白色，说明盖住工具栏的是首次绘制的底色而不是后续的页面内容。
+- 修复是在 `WebScreen.kt` 的 `AndroidView` 上加 `Modifier.clipToBounds()`。同样延迟 1.5 秒的条件下，修复版 10 次冷启动都显示了工具栏（3–5 秒时），基线 10 次都不显示。长按菜单、设置面板和引导卡片的覆盖层仍显示在页面之上。
+- 华为 JEF-AN00 没有装这个版本（测试时手机未连接）。此前在该机上的多次截图中工具栏均正常显示。
+
+**通知权限未开启**。Android 13 起 `POST_NOTIFICATIONS` 是运行时权限。用户在系统对话框里拒绝两次后，系统不再弹出对话框，应用也无法再次请求。此前的实现没有任何提示：「后台提醒」保持开启但收不到通知，设置面板里也没有入口。
+
+- `Notifier.canNotify` 表示应用当前能否发通知：运行时权限已授予，且 `areNotificationsEnabled()` 为真。后者对应没有运行时权限的系统（Android 12）上被用户整体关闭的情况。`Notifier.alert` 发通知前用它判断。
+- 页面加载后通知不可用时出现「通知未开启」卡片，只出现一次（`notify_guide_shown`），「去开启」打开本应用的通知设置页（`ACTION_APP_NOTIFICATION_SETTINGS`）。系统权限对话框还没有结果时不出现。
+- 通知不可用期间，设置面板显示「通知权限 / 未开启，任务提醒不会送达 / 去开启」；恢复后该行自动消失，「通知横幅」入口恢复原有规则。
+- 卡片的选择集中在 `pickGuide`，顺序为：进程被系统结束 → 华为首次引导 → 通知未开启 → 横幅。`app/src/test/java/com/autosquare/zcode/mobile/ui/GuideSelectionTest.kt` 覆盖原生与华为的各条分支，华为分支的结果与 1.0.3 相同。
+
+验证（debug 包）：首次启动在系统对话框选「不允许」，页面加载后出现卡片，日志为 `show guide: NotificationsOff`；「去开启」打开「所有 ZCode 通知」页面，打开总开关后回到应用，卡片自动消失。连续拒绝两次后再次启动，系统不再弹框，应用没有卡片，设置面板显示「通知权限」行；从这里打开总开关并返回后，该行消失。Android 13 及以上，系统的通知总开关和运行时权限是同一项，关掉总开关就撤销权限，「权限已授予但通知被整体关闭」只出现在 Android 12 及以下的设备上，没有对应设备，未验证。
+
+**横幅引导文案**。原生系统从 Android 13 起，通道设置页里的开关叫「在屏幕上弹出」，页面上没有「横幅」字样。`Guide.NoBanner` 在非华为设备上按版本选用 `guide_banner_pop`（Android 13 起）或 `guide_banner`（Android 12，只有重要性级别）。`alerts_v2`、`alerts_silent_v2` 在默认的高重要性下都弹出了横幅。
+
+**验证方法**。
+
+- `Pixel_9_Pro_API_36` 的 `/data` 只剩约 400 MB。系统要求安装后仍保留分区的 10%（约 594 MB）才允许安装，这台虚拟机上装不了新的包。另行建了数据分区 10 GB 的临时虚拟机 `ZCode_Test_API_36`：复制原虚拟机的 `config.ini` 并改 `disk.dataPartition.size`；`settings put system system_locales zh-CN` 后重启，系统语言变为中文；WebView 用 `adb pull` 从原虚拟机取出后 `adb install -r`。镜像自带的 WebView 是 133 版。
+- 空间紧张时可以用只含 x86_64 库的包测试：init 脚本里设置 `defaultConfig.ndk.abiFilters`，构建时加 `-I`，项目文件不变。`android.injected.build.abi` 在没有开启 ABI 分包时不生效。
+- 重置权限的询问状态：`pm revoke <包名> android.permission.POST_NOTIFICATIONS`，再 `pm clear-permission-flags <包名> android.permission.POST_NOTIFICATIONS user-set user-fixed`。
+- 不触摸屏幕触发一次重绘：`cmd uimode night yes`，再 `cmd uimode night no`。
+- debug 包可以通过 WebView 远程调试调用 `window.ZCodeNative.notifyTask('task', 标题, 正文, 去重键, 任务ID)` 和 `relayClosed()`，分别触发任务通知和后台断连提示。
+- Git Bash 下 `adb push`、`adb pull` 的设备路径以 `/data` 开头时会被转换成 Windows 路径，需要 `MSYS_NO_PATHCONV=1`，本地路径写成 `C:/...`。
+- 新建虚拟机上没有复现的问题，先对比两边的首帧耗时（`logcat` 的 `Displayed` 和 `Davey!`），再考虑用延迟制造同样的条件做对照。
 
 ### 后台断连的排查结论（2026-12-08，华为 JEF-AN00）
 
@@ -158,7 +192,7 @@ v1 的 `alerts`、`alerts_silent` 建成的是 DEFAULT，只响铃不弹横幅�
 
 **后台断连提示**。`inject.js` 创建 URL 含 `/remote/ws2` 的 WebSocket 时，除页面自身的回调外另行注册 `open`、`close` 监听，连接存活满 15 秒后关闭才调用 `ZCodeNative.relayClosed()`。页面冷启动时会建立一条中继连接，打开后约 0.45 秒即关闭并重新加载，这是启动流程而不是中断，短于该时长的关闭不上报。`WebScreen.kt` 通过 Activity 生命周期跟踪前后台：连接在后台关闭，或在回到前台 10 秒内关闭（进程解冻后关闭事件可能晚于 `onResume` 送达），记为一次后台中断。「后台提醒」关闭或处于被踢状态时不记。`node tests/background-connection.mjs` 覆盖存活时长过滤、上报、非中继过滤和重复注入。
 
-**后台受限引导**。`service/BackgroundRun.kt` 保存引导状态，`WebScreen.kt` 的 `GuideCard` 是带「去设置」「知道了」的自绘卡片（横幅引导也用它，见「通知横幅」）。华为设备上后台中断改用这张卡片，其他系统仍用每次进程生命周期一次的 Toast。后台受限的卡片在三种情况下出现：
+**后台受限引导**。`service/BackgroundRun.kt` 保存引导状态，`WebScreen.kt` 的 `GuideCard` 是带「去设置」「知道了」的自绘卡片（横幅引导和通知未开启的引导也用它，见「通知横幅」「原生 Android 适配」）。华为设备上后台中断改用这张卡片，其他系统仍用每次进程生命周期一次的 Toast。后台受限的卡片在三种情况下出现：
 
 - 华为首次使用：工作区首次加载后出现一次。此时「耗电详情」多半还不可点击，「去设置」打开设置首页，文案给出 应用和服务 → 应用启动管理 的路径。状态记在 `guide_shown`，卸载重装后重新出现，与被重置的系统设置对应。
 - 中继在后台关闭：回到前台时出现，判断方式同上。
@@ -177,7 +211,9 @@ v1 的 `alerts`、`alerts_silent` 建成的是 DEFAULT，只响铃不弹横幅�
 - 华为首次引导：三种文案显示完整，「去设置」打开 `com.android.settings/.HWSettings`，关闭后重启不再出现。
 - 从最近任务划掉应用：不产生退出记录。
 
-非华为机型的 Toast 分支没有在真机上验证。
+非华为机型的 Toast 分支已在 Android 16 模拟器上验证：切到后台后经远程调试调用 `relayClosed()`，回到前台时日志走 Toast 分支，同一次进程里第二次不再提示；强制停止后重新启动没有卡片。
+
+2026-12-09 在 Android 16 模拟器上核对：退到后台后 `ConnectionService` 进入前台服务，回到前台后停止，没有崩溃。
 
 **拔线复测**。应用已配对时拔掉 USB 线，按 Home 回到桌面等待约 1 分钟，再锁屏 5 分钟以上，最后插回。对照桌面端日志里 `waiting_terminal` 与 `paired` 的时间：亮屏后台与锁屏期间都保持 `paired`，说明未充电场景通过；只有锁屏期间断开，属于系统休眠导致心跳停发，是否在前台服务中持有唤醒锁需要单独评估耗电后决定。
 

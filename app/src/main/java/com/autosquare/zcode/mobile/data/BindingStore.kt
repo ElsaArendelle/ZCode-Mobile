@@ -17,6 +17,7 @@ object BindingStore {
     private const val KEY_KEEPALIVE = "keepalive_enabled"
     private const val KEY_SOUND = "sound_enabled"
     private const val KEY_BANNER_GUIDE = "banner_guide_shown"
+    private const val KEY_NOTIFY_GUIDE = "notify_guide_shown"
 
     /** 页面导航域名白名单。来源：桌面 app.asar endpoint 白名单 + 实测 OAuth 授权域（zchat.z.ai）。 */
     private val ALLOWED_SUFFIXES = listOf(
@@ -86,6 +87,14 @@ object BindingStore {
 
     fun markBannerGuideShown(context: Context) {
         prefs(context).edit().putBoolean(KEY_BANNER_GUIDE, true).apply()
+    }
+
+    /** 「通知未开启」的引导是否已经出现过。 */
+    fun notifyGuideShown(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_NOTIFY_GUIDE, false)
+
+    fun markNotifyGuideShown(context: Context) {
+        prefs(context).edit().putBoolean(KEY_NOTIFY_GUIDE, true).apply()
     }
 
     private fun prefs(context: Context) =

@@ -59,6 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -92,7 +93,7 @@ private const val RESUME_GRACE_MS = 10_000L
  * - 通知：inject.js 观察页面通知载体 → NativeBridge → Notifier
  * - 后台断连：中继连接在退后台期间关闭时，回到前台提示一次
  * - 引导卡片：华为首次使用时主动引导后台设置；检测到后台运行受限（中继在后台关闭、进程被系统强制结束）、
- *   或任务提醒不能弹横幅时，弹出可操作的卡片，见 [GuideCard]
+ *   通知不能发送或任务提醒不能弹横幅时，弹出可操作的卡片，见 [GuideCard]
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -164,6 +165,11 @@ fun WebScreen(url: String, alert: TaskAlert?, onAlertHandled: (TaskAlert) -> Uni
     var channelLowered by remember { mutableStateOf(!Notifier.canShowBanner(context)) }
     // 当前这张横幅卡片是否因通道被调低而出现；只有这种情况在用户调回后自动消失。
     var bannerGuideFromChannel by remember { mutableStateOf(false) }
+    // 通知被整体关闭：Android 13 起是运行时权限未授予，也可能是用户在系统设置里关闭了本应用的通知。
+    // 应用无法代为打开，只能引导。
+    var notificationsOff by remember { mutableStateOf(!Notifier.canNotify(context)) }
+    // 本次进程里系统的权限对话框是否已有结果；对话框还没回答时不提示。
+    var permissionResolved by remember { mutableStateOf(Notifier.hasNotificationPermission(context)) }
     fun showDisconnectHint() {
         relayClosedInBackground = false
         if (guide != null) return
@@ -194,6 +200,7 @@ fun WebScreen(url: String, alert: TaskAlert?, onAlertHandled: (TaskAlert) -> Uni
                     resumedAt = SystemClock.elapsedRealtime()
                     // 用户可能刚从系统通知设置返回。
                     channelLowered = !Notifier.canShowBanner(context)
+                    notificationsOff = !Notifier.canNotify(context)
                     if (relayClosedInBackground) showDisconnectHint()
                 }
                 Lifecycle.Event.ON_PAUSE -> inForeground = false
@@ -205,27 +212,40 @@ fun WebScreen(url: String, alert: TaskAlert?, onAlertHandled: (TaskAlert) -> Uni
     }
 
     // 引导卡片。华为首次使用时主动引导后台设置，此后只在后台运行受限时提示：进程被系统强制结束会连同
-    // WebView 一起消失，只能在下次启动时从退出记录得知。任务提醒不能弹横幅时引导去打开，只引导一次。
-    LaunchedEffect(pageLoaded, channelLowered) {
+    // WebView 一起消失，只能在下次启动时从退出记录得知。通知未开启、任务提醒不能弹横幅时引导去打开，各只引导一次。
+    LaunchedEffect(pageLoaded, channelLowered, notificationsOff, permissionResolved) {
         if (!pageLoaded) return@LaunchedEffect
         if (guide == Guide.NoBanner && bannerGuideFromChannel && !channelLowered) {
             guide = null
             return@LaunchedEffect
         }
+        // 用户刚从系统通知设置里打开通知
+        if (guide == Guide.NotificationsOff && !notificationsOff) {
+            guide = null
+            return@LaunchedEffect
+        }
         if (guide != null || !BindingStore.keepaliveEnabled(context)) return@LaunchedEffect
-        val next = when {
-            BackgroundRun.shouldNoticeKill(context) -> Guide.Killed
-            isHuawei() && !BackgroundRun.guideShown(context) -> Guide.Huawei
-            Notifier.hasNotificationPermission(context) && !BindingStore.bannerGuideShown(context) &&
-                (channelLowered || isHuawei()) -> Guide.NoBanner
-            else -> null
-        } ?: return@LaunchedEffect
+        if (!permissionResolved) return@LaunchedEffect
+        val next = pickGuide(
+            killedBySystem = BackgroundRun.shouldNoticeKill(context),
+            huawei = isHuawei(),
+            huaweiGuideShown = BackgroundRun.guideShown(context),
+            canNotify = !notificationsOff,
+            notifyGuideShown = BindingStore.notifyGuideShown(context),
+            bannerGuideShown = BindingStore.bannerGuideShown(context),
+            channelLowered = channelLowered,
+        ) ?: return@LaunchedEffect
         guide = next
         bannerGuideFromChannel = next == Guide.NoBanner && channelLowered
         Log.i(TAG, "show guide: $next")
-        if (next != Guide.NoBanner) BackgroundRun.markNoticed(context)
+        // 后台受限的卡片才计入 24 小时冷却；通知未开启和横幅与后台运行无关。
+        if (next != Guide.NoBanner && next != Guide.NotificationsOff) BackgroundRun.markNoticed(context)
         if (isHuawei()) BackgroundRun.markGuideShown(context)
-        if (next == Guide.NoBanner) BindingStore.markBannerGuideShown(context)
+        when (next) {
+            Guide.NoBanner -> BindingStore.markBannerGuideShown(context)
+            Guide.NotificationsOff -> BindingStore.markNotifyGuideShown(context)
+            else -> Unit
+        }
     }
 
     // 授权窗口始终独立承载，主页面保留发起授权时的轮询与状态。
@@ -356,7 +376,10 @@ fun WebScreen(url: String, alert: TaskAlert?, onAlertHandled: (TaskAlert) -> Uni
 
     // 请求权限后的前后台切换统一由 Activity 管理。
     val notifLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            // 结果写入 notificationsOff（由 onResume 刷新）；这里只记录对话框已有结果。
+            permissionResolved = true
+        }
     LaunchedEffect(Unit) {
         Notifier.ensureChannels(context)
         if (!Notifier.hasNotificationPermission(context)) {
@@ -412,7 +435,9 @@ fun WebScreen(url: String, alert: TaskAlert?, onAlertHandled: (TaskAlert) -> Uni
         Box(modifier = Modifier.weight(1f)) {
         key(url, reloadKey) {
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            // 裁剪到自身边界：容器默认不裁剪，WebView 首次绘制会把页面底色刷到上方的工具栏区域，
+            // 页面随后静止不再出帧时工具栏就一直不显示（Android 16 上冷启动多次复现）。
+            modifier = Modifier.fillMaxSize().clipToBounds(),
             factory = { ctx ->
                 createWebView(
                     ctx = ctx,
@@ -529,7 +554,8 @@ fun WebScreen(url: String, alert: TaskAlert?, onAlertHandled: (TaskAlert) -> Uni
         }
 
         if (settingsOpen) {
-            SettingsDialog(onDismiss = { settingsOpen = false }, channelLowered = channelLowered)
+            SettingsDialog(onDismiss = { settingsOpen = false }, channelLowered = channelLowered,
+                notificationsOff = notificationsOff)
         }
 
         guide?.let { current ->
@@ -746,7 +772,28 @@ private fun KickBanner(onRescan: () -> Unit, onDismiss: () -> Unit) {
 }
 
 /** 引导卡片的来源，决定文案与「去设置」打开的页面。 */
-private enum class Guide { Killed, Interrupted, Huawei, NoBanner }
+internal enum class Guide { Killed, Interrupted, Huawei, NoBanner, NotificationsOff }
+
+/**
+ * 页面加载后应当出现的引导卡片，按优先级排列；不需要引导时为 null。
+ * [Guide.Interrupted] 由中继在后台关闭触发，不在这里判断。各项由界面层读取后传入，便于覆盖各机型与状态。
+ */
+internal fun pickGuide(
+    killedBySystem: Boolean,
+    huawei: Boolean,
+    huaweiGuideShown: Boolean,
+    canNotify: Boolean,
+    notifyGuideShown: Boolean,
+    bannerGuideShown: Boolean,
+    channelLowered: Boolean,
+): Guide? = when {
+    killedBySystem -> Guide.Killed
+    huawei && !huaweiGuideShown -> Guide.Huawei
+    !canNotify && !notifyGuideShown -> Guide.NotificationsOff
+    // 华为的横幅开关读不到（默认关闭），所以华为不看通道读数，只引导一次
+    canNotify && !bannerGuideShown && (channelLowered || huawei) -> Guide.NoBanner
+    else -> null
+}
 
 private fun isHuawei() = Build.MANUFACTURER.equals("HUAWEI", ignoreCase = true)
 
@@ -793,7 +840,19 @@ private fun openGuideSettings(context: android.content.Context, guide: Guide) {
     when (guide) {
         Guide.Huawei -> openBackgroundSettings(context, fromSettingsRoot = true)
         Guide.NoBanner -> openBannerSettings(context)
+        Guide.NotificationsOff -> openNotificationSettings(context)
         else -> openBackgroundSettings(context, fromSettingsRoot = false)
+    }
+}
+
+/** 打开本应用的通知设置页（通知总开关）。系统没有这个页面时退回应用信息。 */
+private fun openNotificationSettings(context: android.content.Context) {
+    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        openBackgroundSettings(context, fromSettingsRoot = false)
     }
 }
 
@@ -803,21 +862,31 @@ private fun GuideCard(guide: Guide, onDismiss: () -> Unit) {
     val title = when (guide) {
         Guide.Huawei -> R.string.bg_guide_title
         Guide.NoBanner -> R.string.guide_banner_title
+        Guide.NotificationsOff -> R.string.guide_notify_title
         else -> R.string.bg_notice_title
     }
     val body = when (guide) {
         Guide.Killed -> R.string.bg_notice_killed
         Guide.Interrupted -> R.string.bg_notice_interrupted
         Guide.Huawei -> R.string.bg_guide_huawei
-        Guide.NoBanner -> if (isHuawei()) R.string.guide_banner_huawei else R.string.guide_banner
+        Guide.NotificationsOff -> R.string.guide_notify
+        // 原生系统从 Android 13 起通道页里是「在屏幕上弹出」，此前是重要性级别
+        Guide.NoBanner -> when {
+            isHuawei() -> R.string.guide_banner_huawei
+            Build.VERSION.SDK_INT >= 33 -> R.string.guide_banner_pop
+            else -> R.string.guide_banner
+        }
     }
     val path = when {
         guide == Guide.Huawei -> R.string.bg_path_settings
         guide == Guide.NoBanner && isHuawei() -> R.string.guide_path_banner_huawei
+        guide == Guide.NotificationsOff -> R.string.guide_path_notify
         guide == Guide.NoBanner || !isHuawei() -> null
         else -> R.string.bg_path_app_info
     }
-    val openLabel = if (guide == Guide.NoBanner) R.string.guide_open_channel else R.string.bg_notice_open
+    val openLabel =
+        if (guide == Guide.NoBanner || guide == Guide.NotificationsOff) R.string.guide_open_channel
+        else R.string.bg_notice_open
     // 自绘居中卡片（AlertDialog 弹层在 WebView 混合层级坐标错乱）
     Box(
         modifier = Modifier
@@ -856,7 +925,7 @@ private fun GuideCard(guide: Guide, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun SettingsDialog(onDismiss: () -> Unit, channelLowered: Boolean) {
+private fun SettingsDialog(onDismiss: () -> Unit, channelLowered: Boolean, notificationsOff: Boolean) {
     val context = LocalContext.current
     var keepalive by remember { mutableStateOf(BindingStore.keepaliveEnabled(context)) }
     var sound by remember { mutableStateOf(BindingStore.soundEnabled(context)) }
@@ -922,8 +991,24 @@ private fun SettingsDialog(onDismiss: () -> Unit, channelLowered: Boolean) {
                         },
                     )
                 }
-                // 华为的横幅开关应用读不到（默认关闭），所以华为上始终保留入口；其他系统只在通道被调低时出现。
-                if (Notifier.hasNotificationPermission(context) && (isHuawei() || !bannerOn)) {
+                // 通知被整体关闭时保留入口。其余情况下：华为的横幅开关应用读不到（默认关闭），所以华为上始终保留；
+                // 其他系统只在通道被调低时出现。
+                if (notificationsOff) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(stringResource(R.string.settings_notify))
+                            Text(
+                                stringResource(R.string.settings_notify_off),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { openNotificationSettings(context) }) {
+                            Text(stringResource(R.string.settings_notify_open))
+                        }
+                    }
+                }
+                if (!notificationsOff && (isHuawei() || !bannerOn)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(stringResource(R.string.settings_banner))
